@@ -110,10 +110,51 @@ Numbers are zero-originated in the hunk."
 Similar to xdl_change_compact in git."
   hunks)
 
-(defun diff-lisp-emit-diff (change-list a b &optional diff-header)
-  "Output CHANGE-LIST between A and B.  DIFF-HEADER is output at the beginning.
-Similar to xdl_emit_diff in git."
-  (let* ((str (if change-list (or diff-header (format "--- a\n+++ b\n")) "") )
+(defun diff-lisp-emit-diff-rcs (change-list a b)
+  "Output CHANGE-LIST between A and B in RCS patch format."
+  (let* ((str "")
+         x2
+         y2
+         i
+         hunk-list)
+
+    (dolist (change change-list)
+      (setq x2 (nth 2 change))
+      (setq y2 (nth 3 change))
+
+      ;; prepare hunks in the change
+      (setq hunk-list (nth 4 change))
+      ;; push a dummy item
+      (push (list x2 y2 x2 y2) hunk-list)
+      ;; reverse the hunks
+      (setq hunk-list (nreverse hunk-list))
+
+      ;; output hunks in the change
+      (dolist (hunk hunk-list)
+        ;; a hunk, text to delete (d command in RCS)
+        (let ((del-start (nth 0 hunk))
+              (del-count (- (nth 2 hunk) (nth 0 hunk))))
+          (when (> del-count 0)
+            (setq str (concat str (format "d%d %d\n" (1+ del-start) del-count)))))
+
+        ;; b hunk, text to add (a command in RCS)
+        (let ((add-start (nth 0 hunk))
+              (add-count (- (nth 3 hunk) (nth 1 hunk))))
+          (when (> add-count 0)
+            (setq str (concat str (format "a%d %d\n" (1+ add-start) add-count)))
+            (setq i (nth 1 hunk))
+            (while (< i (nth 3 hunk))
+              (setq str (concat str (elt b i) "\n"))
+              (setq i (1+ i)))))))
+
+    str))
+
+(defun diff-lisp-emit-diff-unified (change-list a b &optional diff-header)
+  "Output CHANGE-LIST between A and B in unified diff format.
+DIFF-HEADER is output at the beginning."
+  (let* ((str (if change-list
+                 (or diff-header (format "--- a\n+++ b\n"))
+               ""))
          context-start
          context-end
          x1
@@ -123,14 +164,12 @@ Similar to xdl_emit_diff in git."
          i
          hunk-list)
 
-    (when diff-lisp-debug
-      (message "diff-lisp-emit-diff called => %s %s %s" change-list a b))
-
     (dolist (change change-list)
       (setq x1 (nth 0 change))
       (setq x2 (nth 2 change))
       (setq y1 (nth 1 change))
       (setq y2 (nth 3 change))
+
       ;; output change header
       (setq str (concat str (format "@@ -%s,%s +%s,%s @@\n"
                                     (1+ x1)
@@ -171,10 +210,24 @@ Similar to xdl_emit_diff in git."
 
     str))
 
+(defun diff-lisp-emit-diff (change-list a b &optional diff-header format)
+  "Output CHANGE-LIST between A and B.  DIFF-HEADER is output at the beginning.
+Similar to xdl_emit_diff in git.
+FORMAT can be `rcs' for RCS patch format."
+  (when diff-lisp-debug
+    (message "diff-lisp-emit-diff called => %s %s %s" change-list a b))
+
+  (if (eq format 'rcs)
+      (diff-lisp-emit-diff-rcs change-list a b)
+    (diff-lisp-emit-diff-unified change-list a b diff-header)))
+
 ;;;###autoload
-(defun diff-lisp-diff-strings (s1 s2 &optional diff-header)
-  "Diff string S1 and string S2.  DIFF-HEADER is output at the beginning."
-  (let* ((a (split-string s1 "\n"))
+(defun diff-lisp-diff-strings (s1 s2 &optional diff-header &rest options)
+  "Diff string S1 and string S2.  DIFF-HEADER is output at the beginning.
+OPTIONS is a plist of options:
+  `:format' - Output format, can be `rcs' for RCS patch format."
+  (let* ((format (plist-get options :format))
+         (a (split-string s1 "\n"))
          (b (split-string s2 "\n"))
          (a-hash-list (diff-lisp-lines-to-hash-list a))
          (b-hash-list (diff-lisp-lines-to-hash-list b))
@@ -219,14 +272,19 @@ Similar to xdl_emit_diff in git."
     (setq changes (diff-lisp-change-compact (nreverse changes) a b))
 
     ;; output all changes
-    (diff-lisp-emit-diff changes a b diff-header)))
+    (diff-lisp-emit-diff changes a b diff-header format)))
 
 ;;;###autoload
-(defun diff-lisp-diff-files (f1 f2)
-  "Diff file F1 and file F2."
+(defun diff-lisp-diff-files (f1 f2 &rest options)
+  "Diff file F1 and file F2.
+OPTIONS is a plist of options:
+  `:format' - Output format, can be `rcs' for RCS patch format."
   (let* ((s1 (diff-lisp-file-to-string f1))
-         (s2 (diff-lisp-file-to-string f2)))
-    (diff-lisp-diff-strings s1 s2 (format "--- %s\n+++ %s\n" f1 f2))))
+         (s2 (diff-lisp-file-to-string f2))
+         (format (plist-get options :format))
+         (header (unless (eq format 'rcs)
+                   (format "--- %s\n+++ %s\n" f1 f2))))
+    (apply #'diff-lisp-diff-strings s1 s2 header options)))
 
 (defun diff-lisp-format-region-boundary (b e)
   "Make sure lines are selected and B is less than E."
@@ -278,9 +336,11 @@ Similar to xdl_emit_diff in git."
     (message "Please select the text first."))))
 
 ;;;###autoload
-(defun diff-lisp-diff-a-and-b ()
+(defun diff-lisp-diff-a-and-b (&rest options)
   "Compare current region with region from `diff-lisp-mark-selected-text-as-a'.
-If no region is selected, `kill-ring' or clipboard is used instead."
+If no region is selected, `kill-ring' or clipboard is used instead.
+OPTIONS is a plist of options:
+  `:format' - Output format, can be `rcs' for RCS patch format."
   (interactive)
   (let* (rlt-buf
          cmd
@@ -308,7 +368,7 @@ If no region is selected, `kill-ring' or clipboard is used instead."
 
     (when (and a b)
       (cond
-       ((string= (setq diff-output (diff-lisp-diff-strings a b)) "")
+       ((string= (setq diff-output (apply #'diff-lisp-diff-strings a b nil options)) "")
         (message "Two regions are SAME!"))
 
        (t
